@@ -1,0 +1,6 @@
+# your settings, API keys, install records and backups stay on your PC
+config.json
+state.json
+backups/
+__pycache__/
+*.pyc
