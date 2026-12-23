@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import urllib.error
@@ -17,7 +18,9 @@ import zipfile
 
 APP_NAME = "Forever Addon Manager"
 APP_VERSION = "1.0"
-HERE = os.path.dirname(os.path.abspath(__file__))
+# Settings, records and backups live next to the app: next to the .exe when packaged
+# (a one-file exe unpacks its code to a temp folder, so __file__ isn't a good home).
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(HERE, "state.json")
 BACKUP_DIR = os.path.join(HERE, "backups")
@@ -34,6 +37,10 @@ DEFAULT_CONFIG = {
     "allow_prereleases": False,
     "backups_to_keep": 5,
     "columns": {},                # table layout: order, hidden, widths
+    "ui_scale": "Medium",         # font scale: Small / Medium / Large
+    "background": "default",      # table background picture: default / custom / none
+    "background_fade": "Medium",  # Subtle / Medium / Bold
+    "background_opts": {},        # picture layout: mode fit/fill, zoom, x, y, bar colour, fade_bars
 }
 
 FOREVER_INTERFACE = re.compile(r"\b16\d{3}\b")   # WoW Forever's interface numbers (16001...)
@@ -410,6 +417,20 @@ def find_sources(pkg, cfg, wowup, rec, disc):
     return pkg.sources
 
 
+def curse_key_problem(key):
+    """CurseForge's Core API keys look like '$2a$10$...' (about 60 characters). A 36-character
+    'xxxxxxxx-xxxx-...' value is an author upload token, which the Core API refuses (HTTP 403)."""
+    key = (key or "").strip()
+    if not key:
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", key):
+        return ("That looks like a CurseForge author upload token, not a Core API key. "
+                "Create an API key at console.curseforge.com - it starts with $2a$10$.")
+    if not key.startswith("$2a$"):
+        return "CurseForge API keys usually start with $2a$10$ - check you copied the whole key."
+    return ""
+
+
 def usable(src, cfg):
     return src[0] in ("github", "wowi") or (src[0] == "curseforge" and bool(cfg.get("curseforge_api_key")))
 
@@ -529,7 +550,12 @@ class Http:
 
     def download(self, url, dest, headers=None, progress=NO_PROGRESS):
         h = {"User-Agent": USER_AGENT}
-        h.update(headers or {})
+        host = urllib.parse.urlparse(url).hostname or ""
+        for k, v in (headers or {}).items():
+            # a CurseForge key goes only to CurseForge's own servers (its CDN now asks for it)
+            if k.lower() == "x-api-key" and not (host.endswith("forgecdn.net") or host.endswith("curseforge.com")):
+                continue
+            h[k] = v
         req = urllib.request.Request(url, headers=h)
         with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
             try:
@@ -705,7 +731,8 @@ def latest_curseforge(http, ident, cfg):
         url = f"https://edge.forgecdn.net/files/{fid // 1000}/{fid % 1000}/{urllib.parse.quote(f['fileName'])}"
     folders = [m.get("name") for m in f.get("modules", []) if m.get("name")]
     return Release("curseforge", str(ident), f.get("displayName") or f.get("fileName"), url, f.get("fileName", "addon.zip"),
-                   (f.get("fileDate") or "")[:10], extra={"folders": folders, "file_id": f.get("id")})
+                   (f.get("fileDate") or "")[:10], headers={"x-api-key": cfg["curseforge_api_key"]},
+                   extra={"folders": folders, "file_id": f.get("id")})
 
 
 def murmur2(data, seed=1):
@@ -791,24 +818,46 @@ def curse_fingerprint_match(http, pkg):
     return ""
 
 
+def curse_slugs(pkg):
+    """Likely CurseForge page names: 'Scrap' -> 'scrap', 'AtlasLoot Forever [Core]' -> 'atlasloot-forever'."""
+    out = []
+    for text in (pkg.name, re.sub(r"\[[^\]]*\]|\([^)]*\)", "", pkg.main.title)):
+        s = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", text or "")
+        for cand in (re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-"),
+                     re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")):
+            if cand and cand not in out:
+                out.append(cand)
+    return out
+
+
 def curse_search(http, pkg):
-    """CurseForge projects with this addon's name (and author, when the TOC names one) that have a Forever file."""
+    """CurseForge projects that may be this addon, best first: exact page names (slugs), then a name
+    search (with and without the Forever filter). Projects by a different author than the TOC's are skipped."""
     t = curse_forever_type(http)
-    q = urllib.parse.quote(pkg.main.title or pkg.name)
-    res = http.curse(f"/v1/mods/search?gameId={CURSE_GAME_ID}&searchFilter={q}&pageSize=20"
-                     + (f"&gameVersionTypeId={t}" if t else "")).get("data", [])
+    found, seen = [], set()
     want = tokens(pkg.name) | tokens(pkg.main.title)
     author = author_token(pkg.main.author).lower()
-    out = []
-    for mod in res:
-        names = [a.get("name", "").lower() for a in mod.get("authors", [])]
-        if author and not any(author in n or n in author for n in names if n):
-            continue
-        overlap = len(tokens(mod.get("name", "")) & want)
-        if overlap:
-            out.append((overlap, str(mod["id"]), mod.get("name", "")))
-    out.sort(key=lambda x: -x[0])
-    return out
+
+    def consider(mods, exact):
+        for mod in mods:
+            mid = str(mod.get("id", ""))
+            if not mid or mid in seen:
+                continue
+            names = [a.get("name", "").lower() for a in mod.get("authors", [])]
+            if author and names and not any(author in n or n in author for n in names if n):
+                continue
+            overlap = len(tokens(mod.get("name", "")) & want)
+            if exact or overlap:
+                seen.add(mid)
+                found.append((100 if exact else overlap, mid, mod.get("name", "")))
+
+    for slug in curse_slugs(pkg):
+        consider(http.curse(f"/v1/mods/search?gameId={CURSE_GAME_ID}&slug={urllib.parse.quote(slug)}").get("data", []), True)
+    q = urllib.parse.quote(re.sub(r"\[[^\]]*\]", "", pkg.main.title or pkg.name).strip() or pkg.name)
+    for extra in ((f"&gameVersionTypeId={t}" if t else ""), "&sortField=2&sortOrder=desc"):
+        consider(http.curse(f"/v1/mods/search?gameId={CURSE_GAME_ID}&searchFilter={q}&pageSize=30{extra}").get("data", []), False)
+    found.sort(key=lambda x: -x[0])
+    return found
 
 
 # ================================================================ finding sources online
@@ -828,10 +877,19 @@ def latest(http, pkg, cfg, sources=None):
             msg = f"{SOURCE_NAMES.get(kind)} {ident}: HTTP {e.code}"
             if e.code == 403 and kind == "github":
                 msg += " (GitHub's hourly limit - try later, or add a GitHub token in Settings)"
+            if e.code in (401, 403) and kind == "curseforge":
+                msg = "CurseForge refused your API key (HTTP %d). " % e.code + (
+                    curse_key_problem(cfg.get("curseforge_api_key")) or "Check the key in Settings (console.curseforge.com).")
             errors.append(msg)
         except Exception as e:
             errors.append(f"{SOURCE_NAMES.get(kind)} {ident}: {e}")
     raise RuntimeError("; ".join(errors) or "no usable source")
+
+
+def curse_error(e, cfg):
+    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+        return f"your API key was refused (HTTP {e.code}). " + (curse_key_problem(cfg.get("curseforge_api_key")) or "Check it in Settings.")
+    return str(e)
 
 
 def discover(http, cfg, state, pkg, packages, log):
@@ -880,18 +938,20 @@ def discover(http, cfg, state, pkg, packages, log):
                 except Exception as e:
                     notes.append(f"CurseForge project {mid} matches these files but has {e}")
         except Exception as e:
-            log(f"  {pkg.name}: CurseForge fingerprint check failed ({e})")
+            notes.append("CurseForge check failed: " + curse_error(e, cfg))
         try:
-            for _, mid, name in curse_search(http, pkg):
+            for score, mid, name in curse_search(http, pkg)[:6]:
                 if mid in tried or mid == pkg.main.curse_id:
                     continue
+                tried.append(mid)
                 try:
                     latest_curseforge(http, mid, cfg)
-                    return ("curseforge", mid, f"CurseForge search: {name}"), notes
-                except Exception:
-                    continue
+                    return ("curseforge", mid, f"CurseForge: {name}"), notes
+                except Exception as e:
+                    if score >= 100:  # an exact page-name match that didn't work: say why
+                        notes.append(f"CurseForge '{name}' ({mid}): {curse_error(e, cfg)}")
         except Exception as e:
-            log(f"  {pkg.name}: CurseForge search failed ({e})")
+            notes.append("CurseForge search failed: " + curse_error(e, cfg))
     else:
         notes.append("CurseForge not searched (add your free API key in Settings)")
     # 4. a GitHub repo with exactly the folder's name - only suggested, never used on its own
@@ -930,12 +990,13 @@ def check(http, cfg, state, pkg, packages, log, force_search=False):
     if not pkg.sources:
         # searching costs GitHub's hourly allowance: an addon that wasn't found is searched again after a day
         miss = state.setdefault("not_found", {}).get(pkg.name)
-        key_now = bool(cfg.get("curseforge_api_key"))
+        import hashlib
+        key_now = hashlib.sha256((cfg.get("curseforge_api_key") or "").encode()).hexdigest()[:12]
         if miss and time.time() - miss.get("at", 0) < 86400 and miss.get("key") == key_now and not force_search:
             src, notes = None, miss.get("notes", [])
         else:
             src, notes = discover(http, cfg, state, pkg, packages, log)
-            if not src:
+            if not src and not any("failed" in n for n in notes):  # real "not found", not an error
                 state["not_found"][pkg.name] = {"at": time.time(), "key": key_now, "notes": notes}
                 save_json(STATE_PATH, state)
         tried_discovery = True
@@ -966,7 +1027,7 @@ def check(http, cfg, state, pkg, packages, log, force_search=False):
                     pkg.status, pkg.note = "Error", str(e2)
                     return
             else:
-                pkg.status, pkg.note = "Error", str(e)
+                pkg.status, pkg.note = "Error", str(e) + ("; " + "; ".join(notes) if notes and "refused" not in str(e) else "")
                 return
         else:
             pkg.status, pkg.note = "Error", str(e)

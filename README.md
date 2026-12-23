@@ -4,13 +4,20 @@ A small Windows app that keeps your **World of Warcraft: Forever** addons up to 
 It works out where each installed addon comes from, checks for new versions, and installs,
 updates or uninstalls them, backing everything up first.
 
-Python 3.8+ standard library only: no installs, no accounts, no ads.
+One download, no installs, no accounts, no ads.
 
 ## Getting started
 
-1. Install [Python 3](https://www.python.org/downloads/) (tick "Add python.exe to PATH").
-2. Download this repository (Code → Download ZIP) and unzip it anywhere.
-3. Double-click **Forever Addon Manager.bat**.
+**Easiest:** download **ForeverAddonManager.exe** from the
+[latest release](../../releases/latest) and run it. Nothing else to install.
+Keep it in a folder of its own: its settings, records and backups are saved next to it.
+
+Windows may show "Windows protected your PC" the first time, because the exe isn't signed
+with a paid certificate. Click **More info → Run anyway**. The exe is built by GitHub from
+the code in this repository (see `.github/workflows/build-exe.yml`).
+
+**From source:** install [Python 3](https://www.python.org/downloads/), download this repository
+and double-click **Forever Addon Manager.bat**.
 
 It finds your WoW Forever `Interface\AddOns` folder by itself (from WowUp's settings,
 Battle.net's install location or the usual places). If it can't, set it in **Settings**.
@@ -60,7 +67,8 @@ Select rows to act on just those (Ctrl / Shift for several).
 | Button | What it does |
 | --- | --- |
 | Check for updates | Checks every addon |
-| Update | Installs newer versions (asks first; backs up first) |
+| Update all | Installs every yellow row: newer versions found, and versions that differ from yours (asks first; backs up first; ignores the selection) |
+| Update | Installs newer versions of the selected addons |
 | Uninstall | Removes addons (backs up first; warns about addons that need them; can also remove their saved settings) |
 | Find source | Searches for an addon with no known source; you confirm the match |
 | Set source | `github owner/repo`, `github owner/repo#tag-prefix`, `wowi 12345` or `curseforge 123456` |
@@ -70,12 +78,25 @@ Select rows to act on just those (Ctrl / Shift for several).
 | Backups folder | Opens `backups\` (the last 5 per addon are kept) |
 | Settings | AddOns folder, WowUp file, CurseForge key, GitHub token, updates off, beta versions |
 
+Row colours: **green** up to date · **yellow** update found · **red** needs attention (error, needs a
+CurseForge key) · **orange** not found online · **grey** updates off. The chips at the top count them.
+
 The table: text wraps and rows grow to fit (Notes stay on one line; hover to read all of it).
 Drag a column header to move it, drag its edge to resize, right-click the headers to show or
 hide columns. The layout is remembered.
 
 The **Progress** bar shows what's happening, e.g.
 `Downloading 4/5  SomeAddon  5.2 MB / 9.5 MB  11.7 MB/s download`.
+
+## Look and feel (Edit menu)
+
+- **Background ▸** choose your own picture, use the default one, or none; Subtle / Medium / Bold fade.
+  **Picture settings...**: show the whole picture (bars fill the spare space; black by default, any
+  colour) or fill the window (cropped), zoom, and left/right and up/down position. The picture keeps
+  its proportions and shows behind the whole window.
+- **Font scale ▸** Small (−20%), Medium, Large (+20%).
+
+Running from source, pictures need Pillow (`py -m pip install pillow`); the .exe includes it.
 
 ## Safety
 
@@ -85,7 +106,7 @@ The **Progress** bar shows what's happening, e.g.
 - Your settings, keys and records live in `config.json` / `state.json` next to the app and are
   never uploaded anywhere. API keys are only sent to the site they belong to.
 
-## Command line
+## Command line (from source)
 
 ```
 py forever_addon_manager.py --check        # list updates
@@ -98,7 +119,9 @@ py forever_addon_manager.py --update-all   # install every clear update
 | --- | --- |
 | `forever_addon_manager.py` | the window and command line |
 | `fam_core.py` | finding sources, checking, installing, uninstalling |
-| `fam_table.py` | the table (wrapping rows, movable / hideable columns) |
-| `config.json`, `state.json`, `backups\` | created on first run; stay on your PC |
+| `fam_table.py` | the table (wrapping rows, movable / hideable columns) and the background picture |
+| `fam_icon.py`, `icon.ico` | the app icon |
+| `backgrounds/default.jpg` | the default background picture |
+| `config.json`, `state.json`, `backups\`, `manager.log` | created on first run; stay on your PC |
 
 Not affiliated with Blizzard Entertainment, CurseForge, WoWInterface, WowUp or GitHub.
